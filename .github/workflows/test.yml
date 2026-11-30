@@ -1,0 +1,34 @@
+---
+name: CI Test
+on:
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    container:
+      image: ghcr.io/seacloud-lab/seasearch-ci:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    env:
+      ZINC_WAL_SYNC_INTERVAL: 10ms
+      ZINC_WAL_REDOLOG_NO_SYNC: true
+      ZINC_WAL_ENABLE: false
+      ZINC_ENABLE_TEXT_KEYWORD_MAPPING: true
+
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+          check-latest: true
+      - run: go test ./...
