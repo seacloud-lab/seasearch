@@ -55,6 +55,10 @@ func TestEvictionAndReload(t *testing.T) {
 				"title": map[string]any{
 					"type":     "text",
 					"analyzer": "exact",
+					// Keep this test focused on reload, not dynamic keyword mapping.
+					"fields": map[string]any{
+						"keyword": map[string]any{"type": "keyword", "index": true},
+					},
 				},
 			},
 		},
@@ -117,6 +121,8 @@ func TestEvictionAndReload(t *testing.T) {
 
 	analyzer, err := reloaded.Analyzer("title", "")
 	require.NoError(t, err)
+	require.NotNil(t, analyzer)
+	require.NotNil(t, analyzer.Tokenizer)
 	tokens := analyzer.Analyze([]byte("Mixed CASE"))
 	require.Len(t, tokens, 1)
 	require.Equal(t, "Mixed CASE", string(tokens[0].Term))
