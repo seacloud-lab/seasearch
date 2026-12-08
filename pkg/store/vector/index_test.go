@@ -38,9 +38,8 @@ func TestVecIndex(t *testing.T) {
 				TargetType: kind, Dims: dims, M: 2, NBits: 4,
 				Segments: []*meta.VectorSegment{{Id: 0, Status: vectorstore.StatusGrowing}},
 			}
-			options := Options{Name: "test", StoreName: "test", StorageType: "disk"}
-			manager := NewVecIndexManager(options)
-			defer func() { manager.Close() }()
+			manager := NewVecIndexManager("test", "test", "disk")
+			defer manager.Close()
 			idx, err := manager.Get("field", ref)
 			require.NoError(t, err)
 			require.NoError(t, idx.ReconcileLayout(ctx, ref))
@@ -83,8 +82,9 @@ func TestVecIndex(t *testing.T) {
 			require.NoError(t, err)
 			require.EqualValues(t, 3, ref.Count)
 			manager.Close()
-			manager = NewVecIndexManager(options)
-			idx, err = manager.Get("field", ref)
+			reloadedManager := NewVecIndexManager("test", "test", "disk")
+			defer reloadedManager.Close()
+			idx, err = reloadedManager.Get("field", ref)
 			require.NoError(t, err)
 			result, err = idx.Search(ctx, ref, query, 4, 10)
 			require.NoError(t, err)
@@ -100,7 +100,7 @@ func TestSearchFloat16Flat(t *testing.T) {
 		TargetType: vectorstore.Flat, Dims: 4, StoreWithFloat16: true,
 		Segments: []*meta.VectorSegment{{Id: 0, Status: vectorstore.StatusGrowing}},
 	}
-	manager := NewVecIndexManager(Options{Name: "float16", StoreName: "float16", StorageType: "disk"})
+	manager := NewVecIndexManager("float16", "float16", "disk")
 	defer manager.Close()
 	idx, err := manager.Get("field", ref)
 	require.NoError(t, err)
@@ -130,9 +130,8 @@ func TestIVFPQSealAndReload(t *testing.T) {
 		TargetType: vectorstore.IVFPQ, Dims: 4, M: 2, NBits: 4,
 		Segments: []*meta.VectorSegment{{Id: 0, Status: vectorstore.StatusGrowing}},
 	}
-	options := Options{Name: "ivfpq", StoreName: "ivfpq", StorageType: "disk"}
-	manager := NewVecIndexManager(options)
-	defer func() { manager.Close() }()
+	manager := NewVecIndexManager("ivfpq", "ivfpq", "disk")
+	defer manager.Close()
 	idx, err := manager.Get("field", ref)
 	require.NoError(t, err)
 	ids, vectors := createTestVecs(4, 5100)
@@ -159,8 +158,9 @@ func TestIVFPQSealAndReload(t *testing.T) {
 	require.Greater(t, recall, float32(0))
 	require.LessOrEqual(t, recall, float32(1))
 	manager.Close()
-	manager = NewVecIndexManager(options)
-	idx, err = manager.Get("field", ref)
+	reloadedManager := NewVecIndexManager("ivfpq", "ivfpq", "disk")
+	defer reloadedManager.Close()
+	idx, err = reloadedManager.Get("field", ref)
 	require.NoError(t, err)
 	result, err := idx.Search(ctx, ref, []float32{0.9, 0.2, 0.5, 0.6}, 10, 10)
 	require.NoError(t, err)

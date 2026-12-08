@@ -83,6 +83,16 @@ func SetSettings(c *gin.Context) {
 		return
 	}
 
+	// Analysis settings (analyzers/tokenizers/filters) are frozen when an index
+	// is created and cannot be modified or rebuilt after publication. Calling
+	// store.Create directly avoids both check-then-create races and publishing
+	// a default index via OpenOrCreate before applying settings:
+	// - If the index does not exist, store.Create merges templates with the
+	//   request settings, initializes analyzers, persists metadata, and
+	//   publishes the index atomically under store locks.
+	// - If it already exists (ErrIndexAlreadyExists), any non-empty analysis
+	//   setting is rejected with 400, while an empty settings/analysis payload
+	//   is a no-op 200 (IndexSettings currently only holds Analysis).
 	index, err := store.Create(&meta.IndexSimple{Name: indexName, Settings: settings})
 	if errors.Is(err, store.ErrIndexAlreadyExists) {
 		analysis := settings.Analysis

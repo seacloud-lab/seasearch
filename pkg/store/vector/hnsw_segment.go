@@ -26,7 +26,7 @@ import (
 )
 
 type HNSWSegment struct {
-	resources  *resources
+	files      *indexFileStorage
 	closed     bool // protected by mutex; Close requires the outer Index to be drained
 	store      string
 	dimensions int
@@ -67,9 +67,9 @@ type HNSWSegment struct {
 	index *usearch.Index
 }
 
-func newHNSWSegment(store string, dimensions int, resources *resources) *HNSWSegment {
+func newHNSWSegment(store string, dimensions int, files *indexFileStorage) *HNSWSegment {
 	var seg HNSWSegment
-	seg.resources = resources
+	seg.files = files
 	seg.store = store
 	seg.dimensions = dimensions
 	seg.throttler = rate.NewLimiter(rate.Every(time.Millisecond*30), 1)
@@ -232,14 +232,14 @@ func (seg *HNSWSegment) loadLogs(ctx context.Context, reader *bluge.Reader) erro
 
 func (seg *HNSWSegment) loadHNSW() error {
 	name := path.Join(seg.store, "0000", "hnsw")
-	exist, err := seg.resources.storage.ExistsFile(name)
+	exist, err := seg.files.storage.ExistsFile(name)
 	if err != nil {
 		return fmt.Errorf("failed to check if file exists: %w", err)
 	}
 	if !exist {
 		return nil
 	}
-	name, closer, err := seg.resources.storage.LoadFile(name)
+	name, closer, err := seg.files.storage.LoadFile(name)
 	if err != nil {
 		return fmt.Errorf("failed to load file: %w", err)
 	}
@@ -600,7 +600,7 @@ func (seg *HNSWSegment) buildHNSW(ctx context.Context) (*usearch.Index, error) {
 		return nil, it.Error()
 	}
 
-	file, err := os.CreateTemp(seg.resources.tmpDir, "hnsw.*")
+	file, err := os.CreateTemp(seg.files.tmpDir, "hnsw.*")
 	if err != nil {
 		return nil, fmt.Errorf("failed to create temp file: %w", err)
 	}
@@ -614,7 +614,7 @@ func (seg *HNSWSegment) buildHNSW(ctx context.Context) (*usearch.Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	err = seg.resources.storage.SaveFile(file.Name(), path.Join(seg.store, "0000", "hnsw"))
+	err = seg.files.storage.SaveFile(file.Name(), path.Join(seg.store, "0000", "hnsw"))
 	if err != nil {
 		return nil, fmt.Errorf("failed to save index to storage: %w", err)
 	}
@@ -772,16 +772,13 @@ func (seg *HNSWSegment) searchHNSW(ctx context.Context, query []float32, k int64
 		docIDs = append(docIDs, int64(key))
 	}
 
-	// The HNSW index uses quantized vectors, so the distances returned from
-	// the index are not accurate. We need to re-calculate the distances using
-	// the exact vectors stored in Bluge.
+	// HNSW ranks quantized vectors. Reranking up to 2*k candidates with the
+	// exact vectors stored in Bluge limits reads, but may miss closer neighbors
+	// ranked below that cutoff.
+	docIDs = docIDs[:min(uint64(len(docIDs)), 2*uint64(k))]
 	docIDs, distances, err := seg.searchDocsByIDs(ctx, query, k, docIDs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to search docs by IDs: %w", err)
-	}
-	if len(docIDs) > int(k) {
-		docIDs = docIDs[:k]
-		distances = distances[:k]
 	}
 
 	return docIDs, distances, nil

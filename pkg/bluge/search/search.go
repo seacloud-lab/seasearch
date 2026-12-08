@@ -16,13 +16,12 @@
 package search
 
 import (
-	"container/heap"
 	"context"
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"sync"
-	"sync/atomic"
 
 	"github.com/zincsearch/zincsearch/pkg/config"
 	"github.com/zincsearch/zincsearch/pkg/meta"
@@ -73,6 +72,8 @@ func SearchAndVisitStoredFields(ctx context.Context, reader *bluge.Reader, reque
 	})
 }
 
+// MultiZincSearch searches the given Searchers and may modify query. It closes
+// every Searcher before returning.
 func MultiZincSearch(
 	ctx context.Context,
 	query *meta.ZincQuery,
@@ -80,183 +81,181 @@ func MultiZincSearch(
 	analyzers map[string]*analysis.Analyzer,
 	searchers ...Searcher,
 ) (response *meta.SearchResponse, err error) {
-	// Work on a private slice and close each underlying resource exactly once,
-	// including preflight failures and callers using non-idempotent Readers.
-	owned := make([]*requestSearcher, len(searchers))
-	requestSearchers := make([]Searcher, len(searchers))
+	requestSearchers := make([]*requestSearcher, len(searchers))
 	for i, searcher := range searchers {
-		owned[i] = &requestSearcher{Searcher: searcher}
-		requestSearchers[i] = owned[i]
+		requestSearchers[i] = &requestSearcher{Searcher: searcher}
 	}
-	searchers = requestSearchers
 	defer func() {
-		for _, searcher := range owned {
+		for _, searcher := range requestSearchers {
 			err = errors.Join(err, searcher.Close())
 		}
 	}()
+
 	if query == nil {
 		return nil, fmt.Errorf("query must not be nil")
 	}
-	if err := ctx.Err(); err != nil {
+
+	if len(requestSearchers) == 0 {
+		return &meta.SearchResponse{Hits: meta.Hits{Hits: []meta.Hit{}}}, nil
+	} else if len(requestSearchers) == 1 {
+		return getSingleReaderResult(ctx, query, mappings, analyzers, requestSearchers[0])
+	}
+
+	requests, results, err := prepareMultiSearch(query, mappings, analyzers, len(requestSearchers))
+	if err != nil {
 		return nil, err
 	}
-	if len(searchers) == 0 {
-		return &meta.SearchResponse{
-			Hits: meta.Hits{
-				Hits: []meta.Hit{},
-				Total: meta.Total{
-					Value: 0,
-				}},
-			Took: 0,
-		}, nil
+	if err := collectShardResults(ctx, query, mappings, requestSearchers, requests, results); err != nil {
+		return nil, err
 	}
-	// for single reader, we just get result directly.
-	if len(searchers) == 1 {
-		return getSingleReaderResult(ctx, query, mappings, analyzers, searchers[0])
+	return multiSearchResponse(ctx, query, results)
+}
+
+func prepareMultiSearch(
+	query *meta.ZincQuery,
+	mappings *meta.Mappings,
+	analyzers map[string]*analysis.Analyzer,
+	shardCount int,
+) ([]bluge.SearchRequest, *shardResults, error) {
+	results := &shardResults{
+		bucket: search.NewBucket("", map[string]search.Aggregation{"duration": aggregations.Duration()}),
+		from:   query.From,
+		size:   query.Size,
 	}
-
-	// for multi-reader we need to use heap sort to combine all the results,
-	// and for each reader, it needs to be closed immediately after it completes the search to release resources.
-	bucketAggs := make(map[string]search.Aggregation)
-	bucketAggs["duration"] = aggregations.Duration()
-
-	eg := &errgroup.Group{}
-	eg.SetLimit(config.Global.Shard.GoroutineNum)
-	docs := make(chan *Document, len(searchers)*10)
-	aggs := make(chan *search.Bucket, len(searchers))
-
-	docList := &DocumentList{
-		bucket: search.NewBucket("", bucketAggs),
-		from:   int64(query.From),
-		size:   int64(query.Size),
-	}
-	heap.Init(docList)
-	// handle skip and limit
-	maxSize := int64(query.Size)
+	// Apply the offset after merging results from all shards.
 	query.Size += query.From
 	query.From = 0
 
-	err = uquery.NormalizeQuery(query, mappings, analyzers)
-	if err != nil {
-		return nil, err
-	}
-	req, err := uquery.ParseQueryDSL(query, mappings, analyzers)
-	if err != nil {
-		return nil, err
-	}
-	if docList.sort == nil {
-		if req, ok := req.(*bluge.TopNSearch); ok {
-			docList.sort = req.SortOrder().Copy()
-		}
+	if err := uquery.NormalizeQuery(query, mappings, analyzers); err != nil {
+		return nil, nil, err
 	}
 
-	// Finish parsing before starting any tasks: an error must not leave workers
-	// running after the owning Index reference and metadata lock are released.
-	requests := make([]bluge.SearchRequest, len(searchers))
-	for i := range searchers {
+	// Parse all shard requests before starting any goroutines.
+	requests := make([]bluge.SearchRequest, shardCount)
+	for i := range requests {
 		req, err := uquery.ParseQueryDSL(query, mappings, analyzers)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		requests[i] = req
 	}
-	egDoc := &errgroup.Group{}
-	egDoc.Go(func() error {
+	if req, ok := requests[0].(*bluge.TopNSearch); ok {
+		results.sort = req.SortOrder().Copy()
+	}
+	return requests, results, nil
+}
+
+func collectShardResults(
+	ctx context.Context,
+	query *meta.ZincQuery,
+	mappings *meta.Mappings,
+	searchers []*requestSearcher,
+	requests []bluge.SearchRequest,
+	results *shardResults,
+) error {
+	docs := make(chan searchDocument, len(searchers)*10)
+	aggs := make(chan *search.Bucket, len(searchers))
+
+	var mergers sync.WaitGroup
+	mergers.Go(func() {
 		for doc := range docs {
-			heap.Push(docList, doc)
+			results.docs = append(results.docs, doc)
 		}
-		return nil
 	})
-	egDoc.Go(func() error {
+	mergers.Go(func() {
 		for agg := range aggs {
-			docList.bucket.Merge(agg)
+			results.bucket.Merge(agg)
 		}
-		return nil
 	})
 
+	var workers errgroup.Group
+	workers.SetLimit(config.Global.Shard.GoroutineNum)
 	for i, searcher := range searchers {
-		req := requests[i]
-		searcher := searcher
-		eg.Go(func() error {
-			defer func() {
-				_ = searcher.Close()
-			}()
-
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			var n int64
-			dmi, err := searcher.Search(ctx, req)
-			if err != nil {
-				return err
-			}
-			next, err := dmi.Next()
-			for err == nil && next != nil {
-				if err := ctx.Err(); err != nil {
-					return err
-				}
-				n++
-				hit, err2 := visitMatchedDoc(next, query, mappings)
-				if err2 != nil {
-					return err2
-				}
-				select {
-				case docs <- &Document{hit: &hit, match: next}:
-				case <-ctx.Done():
-					return ctx.Err()
-				}
-				next, err = dmi.Next()
-			}
-			aggs <- dmi.Aggregations()
-
-			if n > atomic.LoadInt64(&docList.size) {
-				atomic.StoreInt64(&docList.size, n)
-			}
-
-			return err
+		workers.Go(func() error {
+			return searchShard(ctx, query, mappings, searcher, requests[i], docs, aggs)
 		})
 	}
-	err = eg.Wait()
+	err := workers.Wait()
 	close(docs)
 	close(aggs)
-	_ = egDoc.Wait()
+	mergers.Wait()
 	if err != nil {
-		return nil, err
+		return err
+	}
+	return ctx.Err()
+}
+
+func searchShard(
+	ctx context.Context,
+	query *meta.ZincQuery,
+	mappings *meta.Mappings,
+	searcher *requestSearcher,
+	request bluge.SearchRequest,
+	docs chan<- searchDocument,
+	aggs chan<- *search.Bucket,
+) error {
+	defer searcher.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	matches, err := searcher.Search(ctx, request)
+	if err != nil {
+		return err
+	}
+	for {
+		match, err := matches.Next()
+		if err != nil || match == nil {
+			aggs <- matches.Aggregations()
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hit, err := visitMatchedDoc(match, query, mappings)
+		if err != nil {
+			return err
+		}
+		select {
+		case docs <- searchDocument{hit: &hit, match: match}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func multiSearchResponse(ctx context.Context, query *meta.ZincQuery, results *shardResults) (*meta.SearchResponse, error) {
+	start := min(max(0, results.from), len(results.docs))
+	count := min(max(0, results.size), len(results.docs)-start)
+	if count > 0 {
+		slices.SortFunc(results.docs, func(a, b searchDocument) int {
+			return results.sort.Compare(a.match, b.match)
+		})
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
-	docList.Done()
-	docList.bucket.Aggregation("duration").Finish()
-
-	if docList.size > maxSize {
-		docList.size = maxSize
-	}
-
+	bucket := results.bucket
+	bucket.Aggregation("duration").Finish()
 	resp := &meta.SearchResponse{
-		Hits: meta.Hits{Hits: []meta.Hit{}},
+		Took: int(bucket.Duration().Milliseconds()),
+		Hits: meta.Hits{
+			Hits:     make([]meta.Hit, 0, count),
+			Total:    meta.Total{Value: int(bucket.Count())},
+			MaxScore: bucket.Metric("max_score"),
+		},
 	}
-
-	hit, err := docList.Next()
-	for err == nil && hit != nil {
-		resp.Hits.Hits = append(resp.Hits.Hits, *hit)
-		hit, err = docList.Next()
+	for _, doc := range results.docs[start : start+count] {
+		resp.Hits.Hits = append(resp.Hits.Hits, *doc.hit)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("search.MultiSearch: error iterating results: %w", err)
-	}
-	resp.Took = int(docList.Aggregations().Duration().Milliseconds())
-	resp.Hits.Total = meta.Total{Value: int(docList.Aggregations().Count())}
-	resp.Hits.MaxScore = docList.Aggregations().Metric("max_score")
-	if err := uquery.FormatResponse(resp, query, docList.Aggregations()); err != nil {
+	if err := uquery.FormatResponse(resp, query, bucket); err != nil {
 		log.Error().Msgf("search.MultiSearch: error format response: %s", err.Error())
 	}
 	return resp, nil
 }
 
-// requestSearcher allows eager per-shard cleanup and a final cleanup pass without
-// closing the underlying Reader twice. All worker tasks exit before the last pass.
+// requestSearcher lets workers close their Searchers as soon as they finish.
+// The cleanup in MultiZincSearch closes only those that are still open.
 type requestSearcher struct {
 	Searcher
 	once sync.Once
@@ -273,9 +272,6 @@ func getSingleReaderResult(ctx context.Context,
 	mappings *meta.Mappings,
 	analyzers map[string]*analysis.Analyzer,
 	reader Searcher) (*meta.SearchResponse, error) {
-	defer func() {
-		_ = reader.Close()
-	}()
 	err := uquery.NormalizeQuery(query, mappings, analyzers)
 	if err != nil {
 		return nil, err
@@ -392,57 +388,15 @@ func visitMatchedDoc(next *search.DocumentMatch, query *meta.ZincQuery, mappings
 	return hit, nil
 }
 
-type Document struct {
+type searchDocument struct {
 	hit   *meta.Hit
 	match *search.DocumentMatch
 }
 
-type DocumentList struct {
-	from   int64
-	size   int64
-	len    int64
-	next   int64
-	docs   []*Document
+type shardResults struct {
+	from   int
+	size   int
+	docs   []searchDocument
 	bucket *search.Bucket
 	sort   search.SortOrder
 }
-
-func (d *DocumentList) Done() {
-	// do skip
-	alldocLen := int64(d.Len())
-	for i := int64(0); i < d.from && i < alldocLen; i++ {
-		heap.Pop(d)
-	}
-	// log size
-	d.len = int64(len(d.docs))
-}
-
-func (d *DocumentList) Next() (*meta.Hit, error) {
-	if d.next >= d.size || d.next >= d.len {
-		return nil, nil
-	}
-	doc := heap.Pop(d)
-	d.next++
-	return doc.(*Document).hit, nil
-}
-
-func (d *DocumentList) Aggregations() *search.Bucket {
-	return d.bucket
-}
-
-func (d *DocumentList) Push(doc interface{}) {
-	d.docs = append(d.docs, doc.(*Document))
-}
-
-func (d *DocumentList) Pop() interface{} {
-	n := len(d.docs)
-	doc := d.docs[n-1]
-	d.docs = d.docs[:n-1]
-	return doc
-}
-
-func (d *DocumentList) Len() int { return len(d.docs) }
-func (d *DocumentList) Less(i, j int) bool {
-	return d.sort.Compare(d.docs[i].match, d.docs[j].match) < 0
-}
-func (d *DocumentList) Swap(i, j int) { d.docs[i], d.docs[j] = d.docs[j], d.docs[i] }

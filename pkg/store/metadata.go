@@ -215,8 +215,8 @@ func formatIndexWithAnalyzers(ref *meta.Index, readOnly bool, analyzers map[stri
 	if err != nil {
 		return nil, err
 	}
-	if ref.ShardNum <= 0 || ref.ShardNum != int64(len(ref.Shards)) {
-		return nil, fmt.Errorf("invalid first shard count for index %s", ref.Name)
+	if ref.ShardNum != 1 {
+		return nil, fmt.Errorf("index %s must have exactly one first shard, metadata declares %d", ref.Name, ref.ShardNum)
 	}
 	if ref.Settings == nil {
 		ref.Settings = new(meta.IndexSettings)
@@ -248,11 +248,9 @@ func formatIndexWithAnalyzers(ref *meta.Index, readOnly bool, analyzers map[stri
 		return nil, err
 	}
 	if !readOnly {
-		index.vector = storevector.NewVecIndexManager(storevector.Options{
-			Name:        ref.Name,
-			StoreName:   index.GetStoreName(),
-			StorageType: ref.StorageType,
-		})
+		index.vector = storevector.NewVecIndexManager(
+			ref.Name, index.GetStoreName(), ref.StorageType,
+		)
 	}
 	return index, nil
 }

@@ -49,22 +49,14 @@ func Stop() {
 }
 
 func Open(name string) (*Index, error) {
-	locker.Lifecycle(name).RLock()
-	defer locker.Lifecycle(name).RUnlock()
+	locker.Lifecycle(name).Lock()
+	defer locker.Lifecycle(name).Unlock()
 
 	if !cluster.AssignCheck(name) {
 		return nil, zincerrors.ErrIndexServerMismatch
 	}
 
 	index, ok := cache.Acquire(name)
-	if ok {
-		return index, nil
-	}
-
-	locker.CacheLoad(name).Lock()
-	defer locker.CacheLoad(name).Unlock()
-
-	index, ok = cache.Acquire(name)
 	if ok {
 		return index, nil
 	}
@@ -79,22 +71,14 @@ func Open(name string) (*Index, error) {
 }
 
 func OpenOrCreate(name string) (*Index, bool, error) {
-	locker.Lifecycle(name).RLock()
-	defer locker.Lifecycle(name).RUnlock()
+	locker.Lifecycle(name).Lock()
+	defer locker.Lifecycle(name).Unlock()
 
 	if !cluster.AssignCheck(name) {
 		return nil, false, zincerrors.ErrIndexServerMismatch
 	}
 
 	index, ok := cache.Acquire(name)
-	if ok {
-		return index, true, nil
-	}
-
-	locker.CacheLoad(name).Lock()
-	defer locker.CacheLoad(name).Unlock()
-
-	index, ok = cache.Acquire(name)
 	if ok {
 		return index, true, nil
 	}
@@ -136,17 +120,16 @@ func Create(request *meta.IndexSimple) (*Index, error) {
 	if err != nil {
 		return nil, err
 	}
-	lifecycle := locker.Lifecycle(name)
-	lifecycle.RLock()
-	defer lifecycle.RUnlock()
+
+	locker.Lifecycle(name).Lock()
+	defer locker.Lifecycle(name).Unlock()
+
 	if !cluster.AssignCheck(name) {
 		return nil, zincerrors.ErrIndexServerMismatch
 	}
-	locker.CacheLoad(name).Lock()
-	defer locker.CacheLoad(name).Unlock()
 
 	// Check existence without acquiring a reference or constructing a runtime
-	// object. The lifecycle and cacheload locks exclude same-name publication.
+	// object. The lifecycle lock excludes same-name publication.
 	cache.mutex.Lock()
 	_, cached := cache.items[name]
 	cache.mutex.Unlock()
@@ -220,7 +203,7 @@ func Delete(name string) error {
 	}
 	var storeName, storageType string
 	if index != nil {
-		// No holder can access metadata now, and the lifecycle write lock keeps
+		// No holder can access metadata now, and the lifecycle lock keeps
 		// the cache entry stable. Use the latest, possibly unsaved, metadata.
 		storeName = index.GetStoreName()
 		storageType = index.GetStorageType()

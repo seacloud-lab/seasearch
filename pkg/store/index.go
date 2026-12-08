@@ -104,9 +104,9 @@ func (index *Index) MarshalJSON() ([]byte, error) {
 	return json.Marshal(index.ref)
 }
 
-// Analyzer selects the same field/name analyzer as the analyze API and returns
-// a request-owned copy. Filters and the tokenizer are borrowed immutable objects;
-// callers may replace them or append filters, but must not mutate the components.
+// Analyzer selects the analyzer by field or name and returns a copy with
+// independent filter slices. Callers may replace the tokenizer or change the
+// slices, but must not mutate the shared tokenizer or filter instances.
 func (index *Index) Analyzer(field, name string) (*analysis.Analyzer, error) {
 	index.mutex.RLock()
 	defer index.mutex.RUnlock()

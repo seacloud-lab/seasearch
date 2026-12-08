@@ -24,15 +24,12 @@ import (
 
 // Init initializes persisted version and aliases without runtime workers.
 func Init() {
-	// check version
 	version, _ := metadata.KV.Get("version")
 	if version == nil {
-		// version have version from v0.2.5
-		// so if no version, it should be <= v0.2.4
+		// Versions before v0.2.5 did not record a version key.
 		version = []byte("v0.2.4")
 	}
 
-	// update version
 	if string(version) != meta.Version {
 		err := metadata.KV.Set("version", []byte(meta.Version))
 		if err != nil {

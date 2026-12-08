@@ -79,10 +79,12 @@ func MultiVectorSearch(ctx context.Context, indexNames []string, query *VectorQu
 	return vectorSearch(ctx, indexes, query)
 }
 
-// VectorRecall borrows an owner Index reference and holds mutex's read lock through
-// sampling, native execution and Reader cleanup. It never reconciles or saves
-// layout. IVFPQ preserves the unweighted mean of per-segment recall (growing
-// segments count as 1); Flat needs no storage resources, and HNSW is unsupported.
+// VectorRecall reports recall for a vector field. The caller must hold an Index
+// reference for an index this node owns until VectorRecall returns. VectorRecall
+// holds the metadata read lock through sampling, native execution and Reader
+// cleanup without reconciling or saving the layout. IVFPQ returns the unweighted
+// mean of per-segment recall, counting growing segments as 1. Flat returns 1
+// after Get validates the layout and obtains the field runtime. HNSW is unsupported.
 func (index *Index) VectorRecall(ctx context.Context, field string, queryCount int, k int64, nprobe int) (float32, error) {
 	err := ctx.Err()
 	if err != nil {
@@ -103,8 +105,6 @@ func (index *Index) VectorRecall(ctx context.Context, field string, queryCount i
 	if err != nil {
 		return 0, err
 	}
-	// Get validates the current layout without opening storage or native objects,
-	// including for Flat's resource-free shortcut.
 	runtime, err := index.vector.Get(field, ref)
 	if err != nil {
 		return 0, fmt.Errorf("get vector field %s on index %s: %w", field, index.name, err)
@@ -186,8 +186,7 @@ func vectorSearch(ctx context.Context, indexes []*Index, query *VectorQuery) (*m
 	}
 	runtimes := make([]storevector.VectorIndex, len(indexes))
 	refs := make([]*meta.VecIndex, len(indexes))
-	// Validate every index before executing any searches. Get only constructs
-	// lightweight runtime objects and validates layout; it never opens resources.
+	// Validate all fields and obtain their runtimes before searching any index.
 	for i, index := range indexes {
 		ref, err := index.vectorMetadata(query.QueryField)
 		if err != nil {

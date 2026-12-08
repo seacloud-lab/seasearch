@@ -32,14 +32,15 @@ func (index *Index) CreateDocuments(operations []DocOperation) error {
 	if err != nil {
 		return err
 	}
-	groups := make(map[string][]text.Operation)
+	shard := index.text.GetShard()
+	ref := index.ref.Shards[shard.GetID()]
+	ops := make([]text.Operation, 0, len(operations))
 	for _, operation := range operations {
-		shard := index.text.GetShardByDocID(operation.DocId)
 		id := text.ShardIDNeedLatest
 		update := operation.Update
 		if update {
 			var err error
-			id, _, err = shard.FindDocument(context.Background(), index.ref.Shards[shard.GetID()], operation.DocId, false)
+			id, _, err = shard.FindDocument(context.Background(), ref, operation.DocId, false)
 			if errors.Is(err, zincerrors.ErrorIDNotFound) {
 				// Keep replacement semantics: an earlier window in this request
 				// may insert the same ID before this operation is committed.
@@ -52,9 +53,9 @@ func (index *Index) CreateDocuments(operations []DocOperation) error {
 		if err != nil {
 			return errors.Join(err, index.save())
 		}
-		groups[shard.GetID()] = append(groups[shard.GetID()], op)
+		ops = append(ops, op)
 	}
-	return index.commit(groups)
+	return index.commit(shard, ops)
 }
 
 // UpdateDocument preserves replace/upsert semantics: insert controls whether an
@@ -67,7 +68,7 @@ func (index *Index) UpdateDocument(docID string, doc map[string]any, insert bool
 	if err != nil {
 		return err
 	}
-	shard := index.text.GetShardByDocID(docID)
+	shard := index.text.GetShard()
 	id, _, err := shard.FindDocument(context.Background(), index.ref.Shards[shard.GetID()], docID, false)
 	update := true
 	if err != nil {
@@ -80,7 +81,7 @@ func (index *Index) UpdateDocument(docID string, doc map[string]any, insert bool
 	if err != nil {
 		return errors.Join(err, index.save())
 	}
-	return index.commit(map[string][]text.Operation{shard.GetID(): {op}})
+	return index.commit(shard, []text.Operation{op})
 }
 
 func (index *Index) DeleteDocument(docID string) error {
@@ -109,13 +110,14 @@ func (index *Index) DeleteDocuments(docIDs []string) error {
 
 // deleteDocuments requires index.mutex's write lock; it does not acquire it.
 func (index *Index) deleteDocuments(docIDs []string, ignoreMissing bool) error {
-	groups := make(map[string][]text.Operation)
+	shard := index.text.GetShard()
+	ref := index.ref.Shards[shard.GetID()]
+	ops := make([]text.Operation, 0, len(docIDs))
 	for _, docID := range docIDs {
 		if len(index.ref.VecIndexes) > 0 && base62.Encode(base62.Decode(docID)) != docID {
 			return fmt.Errorf("document ID (%v) is not a valid base62 string", docID)
 		}
-		shard := index.text.GetShardByDocID(docID)
-		id, _, err := shard.FindDocument(context.Background(), index.ref.Shards[shard.GetID()], docID, false)
+		id, _, err := shard.FindDocument(context.Background(), ref, docID, false)
 		action := meta.ActionTypeDelete
 		if err != nil {
 			if !errors.Is(err, zincerrors.ErrorIDNotFound) {
@@ -129,20 +131,20 @@ func (index *Index) deleteDocuments(docIDs []string, ignoreMissing bool) error {
 				return err
 			}
 		}
-		groups[shard.GetID()] = append(groups[shard.GetID()], text.Operation{
+		ops = append(ops, text.Operation{
 			DocID:   docID,
 			Action:  action,
 			ShardID: id,
 		})
 	}
-	return index.commit(groups)
+	return index.commit(shard, ops)
 }
 
 func (index *Index) GetDocument(docID string) (*meta.Hit, error) {
 	index.mutex.RLock()
 	defer index.mutex.RUnlock()
 
-	shard := index.text.GetShardByDocID(docID)
+	shard := index.text.GetShard()
 	_, hit, err := shard.FindDocument(context.Background(), index.ref.Shards[shard.GetID()], docID, true)
 	return hit, err
 }

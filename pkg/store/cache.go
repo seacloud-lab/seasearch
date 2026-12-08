@@ -92,7 +92,7 @@ func (cache *Cache) Add(index *Index) {
 	cache.items[index.name] = item
 }
 
-// waitIdle requires the caller to hold the lifecycle write lock. This excludes
+// waitIdle requires the caller to hold the lifecycle lock. This excludes
 // acquisitions and replacement while existing holders release their references.
 // A timeout leaves the cache entry and its resources unchanged.
 func (cache *Cache) waitIdle(name string, timeout time.Duration) (*Index, error) {
@@ -197,7 +197,7 @@ func (cache *Cache) cleanIndex(name string, cutoff time.Time) error {
 	if err != nil {
 		return fmt.Errorf("evict index %s: %w", name, err)
 	}
-	// The lifecycle write lock keeps this zero-reference entry stable and blocks
+	// The lifecycle lock keeps this zero-reference entry stable and blocks
 	// reloading until all resource close calls have finished.
 	cache.Del(name)
 	index.closeResources()

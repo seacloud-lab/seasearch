@@ -10,7 +10,7 @@ import (
 	"github.com/zincsearch/zincsearch/pkg/zutils/base62"
 )
 
-// prepareVectors runs before any text worker. Get never repairs metadata;
+// prepareVectors runs before the first text batch. Get never repairs metadata;
 // reconciliation is explicitly serialized here. Only a successful check of all
 // fields is remembered for this Index lifetime, independently of dirty/save
 // success. Partial failures retry all fields on the next call. The enclosing
@@ -40,9 +40,8 @@ func (index *Index) prepareVectors() error {
 	return nil
 }
 
-// batchVectors consumes one confirmed target batch, never combines windows
-// (delete/add ordering matters for repeated IDs). Different text workers may
-// address the same field, so only the parent calls this after all workers finish.
+// batchVectors consumes one confirmed target batch at a time so deletes and
+// adds for repeated IDs are applied in order.
 // All fields are attempted, even if one fails; no component persists metadata.
 // The caller must hold index.mutex's write lock; this helper does not acquire it.
 func (index *Index) batchVectors(actions []*vector.VecAction) error {

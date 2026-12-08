@@ -82,20 +82,12 @@ func (s *SimpleSearcher) Close() error {
 // GetSearchers borrows shard metadata only while selecting runtime shards. The
 // caller protects metadata access; returned searchers retain no metadata pointers.
 func (index *Index) GetSearchers(shards map[string]*meta.IndexShard, timeMin, timeMax int64) []*SimpleSearcher {
-	var searchers []*SimpleSearcher
-	for id, shard := range index.shards {
-		searchers = append(searchers, shard.GetSearchers(shards[id], timeMin, timeMax)...)
-	}
-	return searchers
+	return index.shard.GetSearchers(shards[index.shard.id], timeMin, timeMax)
 }
 
 // GetSearchersByID follows the same metadata borrowing contract as GetSearchers.
 func (index *Index) GetSearchersByID(shards map[string]*meta.IndexShard, timeMin, timeMax int64, ids ...int) []*SimpleSearcher {
-	var searchers []*SimpleSearcher
-	for id, shard := range index.shards {
-		searchers = append(searchers, shard.GetPartialSearchers(shards[id], timeMin, timeMax, ids...)...)
-	}
-	return searchers
+	return index.shard.GetPartialSearchers(shards[index.shard.id], timeMin, timeMax, ids...)
 }
 
 // GetSearchers reads borrowed metadata under the caller's metadata protection.

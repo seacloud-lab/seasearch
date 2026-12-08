@@ -51,9 +51,8 @@ type vectorMaintenanceScheduler struct {
 var vectorMaintenance vectorMaintenanceScheduler
 
 // StartVectorMaintenance starts one worker and an hourly IVFPQ scan. The first
-// scan runs after one hour; HNSW has no periodic compensation. Repeated starts
-// are harmless. Do not start alongside legacy core vector background work on
-// the same storage paths. Application startup integration is deliberately separate.
+// scan runs after one hour. Call it after Start. There is no periodic HNSW scan.
+// Repeated calls are harmless.
 func StartVectorMaintenance() {
 	s := &vectorMaintenance
 	s.controlMutex.Lock()
@@ -76,9 +75,9 @@ func StartVectorMaintenance() {
 }
 
 // StopVectorMaintenance rejects new hints, discards queued hints and waits for
-// both loops and any started maintenance to finish. Open/metadata-lock waits and
-// started native work are not forcibly interrupted. Call before Store.Stop and
-// before closing metadata or storage dependencies. Repeated stops are harmless.
+// both loops and any started maintenance to finish. Cancellation does not
+// interrupt waits in Open, waits for the metadata lock, or started native work.
+// Stop calls this before closing cached indexes. Repeated calls are harmless.
 func StopVectorMaintenance() {
 	s := &vectorMaintenance
 	s.controlMutex.Lock()

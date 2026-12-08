@@ -7,10 +7,11 @@ import (
 	"github.com/zincsearch/zincsearch/pkg/cluster"
 )
 
-// cleanUnassigned handles an ownership-change hint, not a historical assignment
-// snapshot. Locker names include in-flight loads that have not published a cache
-// entry yet. Only names escape the short-lived locks; each entry is rechecked
-// under its lifecycle write lock. Failures are not queued for retry.
+// cleanUnassigned copies index names under the Locker mutex to include loads
+// that have not entered the cache yet. It releases that mutex before checking
+// current assignments. It rechecks ownership under the lifecycle lock and, if
+// it finds an unassigned cache entry, again after existing references are
+// released. Failed cleanup is not queued for retry.
 func (cache *Cache) cleanUnassigned() error {
 	locker.mutex.Lock()
 	names := make([]string, 0, len(locker.items))
@@ -60,7 +61,7 @@ func (cache *Cache) cleanUnassignedIndex(name string) error {
 	idle := item.idle
 	cache.mutex.Unlock()
 
-	// The lifecycle write lock keeps this entry stable and excludes new
+	// The lifecycle lock keeps this entry stable and excludes new
 	// acquisitions. Release needs neither this lock nor the metadata lock.
 	select {
 	case <-closer.HasBeenClosed():

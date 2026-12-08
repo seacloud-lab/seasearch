@@ -91,7 +91,6 @@ func main() {
 	cluster.Init()
 	// init lruCache
 	lru_cache.Init()
-	// Initialize catalog state and the store cache/assignment loop.
 	catalog.Init()
 	if err := store.Start(); err != nil {
 		log.Fatal().Err(err).Msg("failed to start index store")

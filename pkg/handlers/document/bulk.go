@@ -135,9 +135,7 @@ func BulkWorker(target string, body io.Reader) (*BulkResponse, error) {
 	nextLineIsData := false
 	lastLineMetaData := make(map[string]interface{})
 
-	// Synchronous batches: indexName -> []ops
 	indexDocMap := make(map[string][]store.DocOperation)
-	// indexName -> []ids
 	indexDelDocMap := make(map[string][]string)
 
 	var doc map[string]interface{}

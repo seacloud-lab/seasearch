@@ -8,7 +8,6 @@ import (
 	"github.com/zincsearch/zincsearch/pkg/bluge/directory"
 	"github.com/zincsearch/zincsearch/pkg/config"
 	"github.com/zincsearch/zincsearch/pkg/meta"
-	"github.com/zincsearch/zincsearch/pkg/zutils/hash/rendezvous"
 
 	"github.com/blugelabs/bluge/analysis"
 )
@@ -16,9 +15,7 @@ import (
 // Index owns text runtime resources, not persistent metadata. Metadata passed
 // to its methods is borrowed; the caller synchronizes access to that metadata.
 type Index struct {
-	// The first-shard collection and routing table are immutable after New.
-	shardHashing *rendezvous.Rendezvous
-	shards       map[string]*IndexShard
+	shard *IndexShard
 }
 
 type Options struct {
@@ -31,7 +28,7 @@ type Options struct {
 	DefaultSearchAnalyzer *analysis.Analyzer
 }
 
-// New borrows shard metadata to initialize runtime shards and routing without
+// New borrows shard metadata to initialize the runtime shard without
 // retaining metadata references or opening storage. The caller protects metadata
 // access for the duration of this call.
 // StoreName is the already resolved hashed or legacy plain storage path.
@@ -44,13 +41,10 @@ func New(options Options, shards map[string]*meta.IndexShard) (*Index, error) {
 	default:
 		return nil, fmt.Errorf("invalid storage type: %s", options.StorageType)
 	}
-	if len(shards) == 0 {
-		return nil, fmt.Errorf("index %s has no first shards", options.Name)
+	if len(shards) != 1 {
+		return nil, fmt.Errorf("index %s must have exactly one first shard, got %d", options.Name, len(shards))
 	}
-	index := &Index{
-		shardHashing: rendezvous.New(),
-		shards:       make(map[string]*IndexShard, len(shards)),
-	}
+	index := new(Index)
 	for id, shard := range shards {
 		if shard == nil || shard.ID != id || id == "" {
 			return nil, fmt.Errorf("invalid first shard %q", id)
@@ -70,19 +64,20 @@ func New(options Options, shards map[string]*meta.IndexShard) (*Index, error) {
 			}
 			first.shards[i] = &IndexSecondShard{id: second.ID}
 		}
-		index.shards[id] = first
-		index.shardHashing.Add(id)
+		index.shard = first
 	}
 	return index, nil
+}
+
+func (index *Index) GetShard() *IndexShard {
+	return index.shard
 }
 
 // Close closes all cached Writers. The caller must first drain Index references
 // and close all request Readers. This is resource cleanup, not reference release.
 // Writer cleanup failures are logged by their owning shards, not returned.
 func (index *Index) Close() {
-	for _, shard := range index.shards {
-		shard.Close()
-	}
+	index.shard.Close()
 }
 
 // Delete removes persistent text data after all owner resources have closed.

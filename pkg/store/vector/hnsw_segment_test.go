@@ -13,9 +13,9 @@ import (
 func makeHNSWSegmentForTest(t *testing.T) *HNSWSegment {
 	t.Helper()
 	configureVectorTest(t)
-	r := &resources{}
-	require.NoError(t, r.ensure())
-	return newHNSWSegment("hnsw", 2, r)
+	files, err := newIndexFileStorage()
+	require.NoError(t, err)
+	return newHNSWSegment("hnsw", 2, files)
 }
 
 func TestHNSWSegment_BatchAndSearchCacheOnly(t *testing.T) {
@@ -175,7 +175,7 @@ func TestHNSWSegment_ReloadPersistence(t *testing.T) {
 	store := seg.store
 	seg.Close()
 
-	seg2 := newHNSWSegment(store, 2, seg.resources)
+	seg2 := newHNSWSegment(store, 2, seg.files)
 	defer seg2.Close()
 
 	ids, _, err := seg2.Search(context.Background(), zutils.MinuteVector(0), 2)

@@ -8,8 +8,6 @@ import (
 	zincsearch "github.com/zincsearch/zincsearch/pkg/bluge/search"
 	"github.com/zincsearch/zincsearch/pkg/meta"
 	"github.com/zincsearch/zincsearch/pkg/store/text"
-	"github.com/zincsearch/zincsearch/pkg/uquery"
-	"github.com/zincsearch/zincsearch/pkg/uquery/timerange"
 )
 
 // GetSearchers selects shards using store-owned metadata without opening Readers
@@ -54,8 +52,9 @@ func (index *Index) SearchWithStats(query *meta.ZincQuery, stats *zincsearch.Uni
 	return index.PartialSearch(nil, query, stats)
 }
 
-// PartialSearch treats an empty ID list as all shards. stats is borrowed read-only;
-// nil uses ordinary scoring. It does not acquire or release an Index reference.
+// PartialSearch searches all shards in the query's time range when ids is empty.
+// The caller must hold an Index reference until PartialSearch returns.
+// PartialSearch may modify query. It only reads stats; nil uses ordinary scoring.
 func (index *Index) PartialSearch(ids []int, query *meta.ZincQuery, stats *zincsearch.UnifiedStats) (*meta.SearchResponse, error) {
 	ctx, cancel, err := queryContext(query)
 	if err != nil {
@@ -73,18 +72,11 @@ func (index *Index) PartialSearch(ids []int, query *meta.ZincQuery, stats *zincs
 // It consumes results and closes every Searcher/Reader before returning, including
 // on failure. Callers must not use a partial response when an error is returned.
 func (index *Index) partialSearch(ctx context.Context, ids []int, query *meta.ZincQuery, stats *zincsearch.UnifiedStats) (*meta.SearchResponse, error) {
-	err := prepareQuery(index, query)
-	if err != nil {
-		return nil, err
-	}
-	timeMin, timeMax := timerange.Query(query.Query)
-	var searchers []*text.SimpleSearcher
-	if len(ids) == 0 {
-		searchers = index.getSearchers(timeMin, timeMax)
-	} else {
-		searchers = index.getSearchersByID(timeMin, timeMax, ids...)
-	}
-	return executeSearch(ctx, index, query, stats, searchers)
+	return text.Search(ctx, query, index.ref.Mappings, index.analyzers, stats, text.SearchTarget{
+		Index:          index.text,
+		Shards:         index.ref.Shards,
+		SecondShardIDs: ids,
+	})
 }
 
 func queryContext(query *meta.ZincQuery) (context.Context, context.CancelFunc, error) {
@@ -97,36 +89,4 @@ func queryContext(query *meta.ZincQuery) (context.Context, context.CancelFunc, e
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return ctx, cancel, nil
-}
-
-// prepareQuery requires the Index metadata lock to be held.
-func prepareQuery(index *Index, query *meta.ZincQuery) error {
-	err := uquery.NormalizeQuery(query, index.ref.Mappings, index.analyzers)
-	if err != nil {
-		return err
-	}
-	_, err = uquery.ParseQueryDSL(query, index.ref.Mappings, index.analyzers)
-	return err
-}
-
-// All participating Index metadata locks remain held through execution and cleanup.
-func executeSearch(ctx context.Context, index *Index, query *meta.ZincQuery, stats *zincsearch.UnifiedStats, bases []*text.SimpleSearcher) (*meta.SearchResponse, error) {
-	searchers := make([]zincsearch.Searcher, len(bases))
-	for i, base := range bases {
-		if stats == nil {
-			searchers[i] = base
-		} else {
-			searchers[i] = text.NewUnifiedSearcher(base, stats)
-		}
-	}
-	defer func() {
-		for _, searcher := range searchers {
-			searcher.Close()
-		}
-	}()
-	err := ctx.Err()
-	if err != nil {
-		return nil, err
-	}
-	return zincsearch.MultiZincSearch(ctx, query, index.ref.Mappings, index.analyzers, searchers...)
 }

@@ -9,9 +9,8 @@ import (
 	"github.com/zincsearch/zincsearch/pkg/vector"
 )
 
-// ShardWriteResult contains only operation-owned values. Parallel first-shard
-// workers never mutate shared metadata. The store applies results after waiting
-// for every worker, including workers that failed after a partial commit.
+// ShardWriteResult accumulates request-owned results across batches, including
+// results from partial writes. The store applies statistics after writing.
 type ShardWriteResult struct {
 	Seconds map[int64]*SecondWriteResult
 	// ReadyVectors preserves target-batch order. Only batches whose primary

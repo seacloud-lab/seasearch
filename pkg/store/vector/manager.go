@@ -18,64 +18,49 @@ var (
 	ErrVecIndexCorruption = errors.New("vector index storage does not match metadata")
 )
 
-// Options contains immutable, store-owned values. Paths exclude VecPrefix.
-type Options struct {
-	Name        string
-	StoreName   string
-	StorageType string
-}
-
-type resources struct {
-	mutex   sync.Mutex
-	storage vectorstore.ObjStore
-	tmpDir  string
-}
-
-// ensure is called by operations, never while holding the manager cache lock.
-// Failed initialization may be retried; there are no native resources to publish.
-func (r *resources) ensure() error {
-	r.mutex.Lock()
-	defer r.mutex.Unlock()
-
-	if r.storage != nil {
-		return nil
-	}
-	storage, err := vectorstore.GetVectorStorage()
-	if err != nil {
-		return err
-	}
-	tmpDir := path.Join(config.Global.DataPath, vectorstore.VecPrefix, "tmp")
-	err = os.MkdirAll(tmpDir, 0755)
-	if err != nil {
-		return err
-	}
-	r.storage, r.tmpDir = storage, tmpDir
-	return nil
-}
-
-// VecIndexManager belongs to exactly one owner Index. Every user must hold that
-// Index's reference and metadata lock. It never acquires Index references, saves
-// metadata, or starts background work. There is no cross-Index runtime cache.
+// VecIndexManager manages VectorIndex instances for one Index.
+// Callers must hold the Index reference and appropriate metadata lock.
 type VecIndexManager struct {
-	options   Options
-	mutex     sync.Mutex
-	fields    map[string]VectorIndex
-	resources *resources
-	closed    bool
+	name        string
+	storeName   string
+	storageType string
+
+	mutex  sync.Mutex
+	fields map[string]VectorIndex
+	files  *indexFileStorage
+	closed bool
 }
 
-// NewVecIndexManager allocates only Go objects, including for text-only indexes.
-func NewVecIndexManager(options Options) *VecIndexManager {
+// NewVecIndexManager creates a VecIndexManager without opening storage resources.
+func NewVecIndexManager(name, storeName, storageType string) *VecIndexManager {
 	return &VecIndexManager{
-		options: options,
-		fields:  make(map[string]VectorIndex),
+		name:        name,
+		storeName:   storeName,
+		storageType: storageType,
+		fields:      make(map[string]VectorIndex),
 	}
 }
 
-// Get borrows ref read-only and copies immutable configuration. Actual Writer
-// and native resource loading happens in operations, after the manager lock is
-// released. Layout reconciliation is an explicit write operation, not a Get side
-// effect. Callers must not retain the returned runtime beyond their Index use.
+// Delete removes all vector fields of an index without opening vector resources.
+// storeName is the validated hashed or legacy plain index storage path. Callers
+// must first close any runtime vector resources before removing their storage.
+func Delete(storeName, storageType string) error {
+	if storageType != config.Global.StorageType {
+		return fmt.Errorf("configured storage backend is %s, index uses %s", config.Global.StorageType, storageType)
+	}
+	store, err := vectorstore.GetVectorStorage()
+	if err != nil {
+		return err
+	}
+	err = store.RemoveDir(storeName)
+	if err != nil {
+		return err
+	}
+	return os.RemoveAll(path.Join(config.Global.DataPath, vectorstore.VecPrefix, storeName))
+}
+
+// Get returns or creates the VectorIndex for field using the given metadata.
+// It initializes shared storage resources before creating the first field runtime.
 func (m *VecIndexManager) Get(field string, ref *meta.VecIndex) (VectorIndex, error) {
 	m.mutex.Lock()
 	defer m.mutex.Unlock()
@@ -87,8 +72,8 @@ func (m *VecIndexManager) Get(field string, ref *meta.VecIndex) (VectorIndex, er
 	if err != nil {
 		return nil, err
 	}
-	if m.options.StorageType != config.Global.StorageType {
-		return nil, fmt.Errorf("configured storage backend is %s, index uses %s", config.Global.StorageType, m.options.StorageType)
+	if m.storageType != config.Global.StorageType {
+		return nil, fmt.Errorf("configured storage backend is %s, index uses %s", config.Global.StorageType, m.storageType)
 	}
 	cfg := configFromMeta(ref)
 	if runtime := m.fields[field]; runtime != nil {
@@ -97,31 +82,58 @@ func (m *VecIndexManager) Get(field string, ref *meta.VecIndex) (VectorIndex, er
 		}
 		return runtime, nil
 	}
-	if m.resources == nil {
-		m.resources = &resources{}
+	if m.files == nil {
+		files, err := newIndexFileStorage()
+		if err != nil {
+			return nil, fmt.Errorf("initialize vector resources: %w", err)
+		}
+		m.files = files
 	}
 	subPath := field
 	if ref.StoreWithHash {
 		subPath = zutils.GetHashEncode(field)
 	}
-	runtime := &fieldIndex{
-		name:      path.Join(m.options.Name, field),
-		storeName: path.Join(m.options.StoreName, subPath),
-		settings:  cfg,
-		resources: m.resources,
-		segments:  make(map[int]*IVFPQSegment),
-	}
-	if cfg.TargetType == vectorstore.HNSW {
-		runtime.hnsw = newHNSWSegment(runtime.storeName, cfg.Dims, m.resources)
+	name := path.Join(m.name, field)
+	storeName := path.Join(m.storeName, subPath)
+	var runtime VectorIndex
+	switch cfg.TargetType {
+	case vectorstore.Flat:
+		runtime = &FlatIndex{
+			baseIndex: baseIndex{
+				name:      name,
+				storeName: storeName,
+				settings:  cfg,
+				files:     m.files,
+			},
+		}
+	case vectorstore.IVFPQ:
+		runtime = &IvfPqIndex{
+			baseIndex: baseIndex{
+				name:      name,
+				storeName: storeName,
+				settings:  cfg,
+				files:     m.files,
+			},
+			segments: make(map[int]*IVFPQSegment),
+		}
+	case vectorstore.HNSW:
+		runtime = &HNSWIndex{
+			baseIndex: baseIndex{
+				name:      name,
+				storeName: storeName,
+				settings:  cfg,
+				files:     m.files,
+			},
+			segment: newHNSWSegment(storeName, cfg.Dims, m.files),
+		}
+	default:
+		return nil, fmt.Errorf("invalid vector index type %q", cfg.TargetType)
 	}
 	m.fields[field] = runtime
 	return runtime, nil
 }
 
-// Close requires all owner Index users to have drained. Unpublish everything
-// before cleanup; a partially closed runtime is never reused, even on failure.
-// Resource owners log cleanup failures and discard their references regardless;
-// failures are not returned and do not prevent other fields from being closed.
+// Close closes all cached field indexes. Callers must ensure no operations are in flight.
 func (m *VecIndexManager) Close() {
 	m.mutex.Lock()
 	if m.closed {
@@ -131,10 +143,33 @@ func (m *VecIndexManager) Close() {
 	m.closed = true
 	fields := m.fields
 	m.fields = nil
-	m.resources = nil
+	m.files = nil
 	m.mutex.Unlock()
 
 	for _, runtime := range fields {
 		runtime.Close()
 	}
+}
+
+type indexFileStorage struct {
+	storage vectorstore.ObjStore
+	tmpDir  string
+}
+
+func newIndexFileStorage() (*indexFileStorage, error) {
+	storage, err := vectorstore.GetVectorStorage()
+	if err != nil {
+		return nil, err
+	}
+	tmpDir := path.Join(config.Global.DataPath, vectorstore.VecPrefix, "tmp")
+	if err := os.MkdirAll(tmpDir, 0755); err != nil {
+		return nil, err
+	}
+	return &indexFileStorage{storage: storage, tmpDir: tmpDir}, nil
+}
+
+// Disk SaveFile moves the temporary file, whereas object backends may leave it.
+// Cleanup is best-effort and must not invalidate a published snapshot.
+func removeMaintenanceFile(name string) {
+	_ = os.Remove(name)
 }

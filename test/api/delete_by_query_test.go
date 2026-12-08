@@ -34,7 +34,6 @@ func TestDeleteByQueryWindow(t *testing.T) {
 	require.Equal(t, 2, response.Deleted)
 	require.Empty(t, response.Failures)
 
-	// Confirm the actual remaining data, not just the reported deletion count.
 	require.ElementsMatch(t, []string{name + "/1", name + "/4", name + "/5"}, hitKeys(searchDocuments(t, name, allDocuments())))
 	for _, id := range []string{"2", "3"} {
 		apiJSON(t, "GET", "/api/"+name+"/_doc/"+id, nil, 400, nil)

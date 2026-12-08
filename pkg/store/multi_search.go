@@ -11,7 +11,6 @@ import (
 	"github.com/zincsearch/zincsearch/pkg/meta"
 	"github.com/zincsearch/zincsearch/pkg/metadata"
 	"github.com/zincsearch/zincsearch/pkg/store/text"
-	"github.com/zincsearch/zincsearch/pkg/uquery/timerange"
 )
 
 type PartialIndexes map[string][]int
@@ -53,16 +52,15 @@ func MultiSearch(indexNames []string, query *meta.ZincQuery) (*meta.SearchRespon
 	}
 	unlock := lockQueryIndexes(indexes)
 	defer unlock()
-	err = prepareQuery(indexes[0], query)
-	if err != nil {
-		return nil, err
-	}
-	timeMin, timeMax := timerange.Query(query.Query)
-	var searchers []*text.SimpleSearcher
+	targets := make([]text.SearchTarget, 0, len(indexes))
 	for _, index := range indexes {
-		searchers = append(searchers, index.getSearchers(timeMin, timeMax)...)
+		targets = append(targets, text.SearchTarget{
+			Index:  index.text,
+			Shards: index.ref.Shards,
+		})
 	}
-	return executeSearch(ctx, indexes[0], query, nil, searchers)
+	first := indexes[0]
+	return text.Search(ctx, query, first.ref.Mappings, first.analyzers, nil, targets...)
 }
 
 func matchedIndexNames(patterns []string) ([]string, error) {

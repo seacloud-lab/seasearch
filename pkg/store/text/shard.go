@@ -42,15 +42,6 @@ type IndexSecondShard struct {
 	lock   sync.Mutex
 }
 
-func (index *Index) GetShardByDocID(docID string) *IndexShard {
-	shardKey := index.shardHashing.Lookup(docID)
-	return index.shards[shardKey]
-}
-
-func (index *Index) GetShardByShardKey(shardKey string) *IndexShard {
-	return index.shards[shardKey]
-}
-
 func (s *IndexShard) GetLatestShardID() int64 {
 	s.lock.RLock()
 	defer s.lock.RUnlock()
