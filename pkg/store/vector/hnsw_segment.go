@@ -22,6 +22,7 @@ import (
 	"github.com/blugelabs/bluge"
 	"github.com/rs/zerolog/log"
 	usearch "github.com/unum-cloud/usearch/golang"
+	"golang.org/x/sync/semaphore"
 	"golang.org/x/time/rate"
 )
 
@@ -64,7 +65,9 @@ type HNSWSegment struct {
 	// added to docTS.
 	docTS map[int64]int64
 
-	index *usearch.Index
+	index            *usearch.Index
+	// USearch has a fixed pool of search contexts. Allow one native search at a time.
+	concurrentSearch *semaphore.Weighted
 }
 
 func newHNSWSegment(store string, dimensions int, files *indexFileStorage) *HNSWSegment {
@@ -72,6 +75,7 @@ func newHNSWSegment(store string, dimensions int, files *indexFileStorage) *HNSW
 	seg.files = files
 	seg.store = store
 	seg.dimensions = dimensions
+	seg.concurrentSearch = semaphore.NewWeighted(1)
 	seg.throttler = rate.NewLimiter(rate.Every(time.Millisecond*30), 1)
 	seg.cache.docIDIndex = make(map[int64]int)
 	seg.docTS = make(map[int64]int64)
@@ -750,6 +754,7 @@ func (seg *HNSWSegment) searchCache(query []float32, k int64) ([]int64, []float3
 	return docIDs, distances, nil
 }
 
+// The caller must hold seg.mutex's read lock until searchHNSW returns.
 func (seg *HNSWSegment) searchHNSW(ctx context.Context, query []float32, k int64) ([]int64, []float32, error) {
 	if seg.index == nil {
 		return nil, nil, nil
@@ -759,7 +764,12 @@ func (seg *HNSWSegment) searchHNSW(ctx context.Context, query []float32, k int64
 	// enough results from the HNSW index, even after filtering out any
 	// documents that have been updated or deleted in unapplied logs.
 	limit := uint(k + int64(len(seg.docTS)))
+	err := seg.concurrentSearch.Acquire(ctx, 1)
+	if err != nil {
+		return nil, nil, err
+	}
 	keys, _, err := seg.index.Search(query, limit)
+	seg.concurrentSearch.Release(1)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to search: %w", err)
 	}

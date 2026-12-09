@@ -445,7 +445,7 @@ func (s *IVFPQSegment) searchIvfPq(ctx context.Context, segRef *meta.VectorSegme
 		return nil, err
 	}
 	req := bluge.NewAllMatches(q)
-	vectors, ids, err := s.getVectors(ctx, segRef, segRef.Count, req)
+	vectors, ids, err := s.getVectors(ctx, segRef, int64(len(docIds)), req)
 	if err != nil {
 		return nil, err
 	}
