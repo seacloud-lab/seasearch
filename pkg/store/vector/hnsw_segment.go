@@ -65,9 +65,10 @@ type HNSWSegment struct {
 	// added to docTS.
 	docTS map[int64]int64
 
-	index            *usearch.Index
+	index *usearch.Index
 	// USearch has a fixed pool of search contexts. Allow one native search at a time.
 	concurrentSearch *semaphore.Weighted
+	trackedMemBytes  int64
 }
 
 func newHNSWSegment(store string, dimensions int, files *indexFileStorage) *HNSWSegment {
@@ -116,6 +117,23 @@ func (seg *HNSWSegment) closeResources() {
 	seg.cache.docIDIndex = make(map[int64]int)
 	seg.docTS = make(map[int64]int64)
 	seg.hnswLogID, seg.latestLogID = 0, 0
+	updateTrackedMemory(&seg.trackedMemBytes, 0)
+}
+
+// syncMemoryUsage recalculates memory used by the native HNSW index and the
+// in-memory log cache, and updates the global tracker.
+// The caller must hold seg.mutex's write lock.
+func (seg *HNSWSegment) syncMemoryUsage() {
+	var total int64
+	if seg.index != nil {
+		mem, err := seg.index.MemoryUsage()
+		if err == nil {
+			total += int64(mem)
+		}
+	}
+	total += int64(len(seg.cache.docVectors))*4 + int64(len(seg.cache.docIDs))*8
+	updateTrackedMemory(&seg.trackedMemBytes, total)
+	log.Debug().Str("store", seg.store).Int64("segment_bytes", total).Int64("total_vector_bytes", VectorMemoryBytes()).Msg("updated HNSW vector memory usage")
 }
 
 func (seg *HNSWSegment) load(ctx context.Context) error {
@@ -135,6 +153,11 @@ func (seg *HNSWSegment) load(ctx context.Context) error {
 
 	if seg.loaded.Load() {
 		return nil
+	}
+
+	err = checkVectorMemoryLimit(seg.store)
+	if err != nil {
+		return err
 	}
 
 	name := filepath.Join(vector.VecPrefix, seg.store, "0000", "stored_vec")
@@ -184,6 +207,7 @@ func (seg *HNSWSegment) load(ctx context.Context) error {
 	}
 	reader.Close()
 
+	seg.syncMemoryUsage()
 	seg.loaded.Store(true)
 
 	return nil
@@ -367,6 +391,7 @@ func (seg *HNSWSegment) Batch(ctx context.Context, addIDs []int64, vectors [][]f
 	for i, docID := range addIDs {
 		seg.updateCache(docID, vectors[i])
 	}
+	seg.syncMemoryUsage()
 	maps.Copy(seg.docTS, docTS)
 
 	return count, ctx.Err()
@@ -686,6 +711,7 @@ func (seg *HNSWSegment) cleanLogs(ctx context.Context, logID int64, index *usear
 	}
 	seg.index = index
 	index = nil
+	seg.syncMemoryUsage()
 	seg.mutex.Unlock()
 
 	return nil

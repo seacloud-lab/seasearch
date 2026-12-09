@@ -6,16 +6,22 @@ import (
 	"os"
 	"path"
 	"sync"
+	"sync/atomic"
 
 	"github.com/zincsearch/zincsearch/pkg/config"
 	"github.com/zincsearch/zincsearch/pkg/meta"
 	vectorstore "github.com/zincsearch/zincsearch/pkg/vector"
 	"github.com/zincsearch/zincsearch/pkg/zutils"
+
+	"github.com/rs/zerolog/log"
 )
 
 var (
-	ErrClosed             = errors.New("vector runtime is closed")
-	ErrVecIndexCorruption = errors.New("vector index storage does not match metadata")
+	ErrClosed                    = errors.New("vector runtime is closed")
+	ErrVecIndexCorruption        = errors.New("vector index storage does not match metadata")
+	ErrVectorMemoryLimitExceeded = errors.New("vector index memory usage exceeds limit")
+
+	vectorMemoryBytes atomic.Int64
 )
 
 // VecIndexManager manages VectorIndex instances for one Index.
@@ -82,6 +88,11 @@ func (m *VecIndexManager) Get(field string, ref *meta.VecIndex) (VectorIndex, er
 		}
 		return runtime, nil
 	}
+	name := path.Join(m.name, field)
+	err = checkVectorMemoryLimit(name)
+	if err != nil {
+		return nil, err
+	}
 	if m.files == nil {
 		files, err := newIndexFileStorage()
 		if err != nil {
@@ -93,7 +104,6 @@ func (m *VecIndexManager) Get(field string, ref *meta.VecIndex) (VectorIndex, er
 	if ref.StoreWithHash {
 		subPath = zutils.GetHashEncode(field)
 	}
-	name := path.Join(m.name, field)
 	storeName := path.Join(m.storeName, subPath)
 	var runtime VectorIndex
 	switch cfg.TargetType {
@@ -172,4 +182,40 @@ func newIndexFileStorage() (*indexFileStorage, error) {
 // Cleanup is best-effort and must not invalidate a published snapshot.
 func removeMaintenanceFile(name string) {
 	_ = os.Remove(name)
+}
+
+// VectorMemoryBytes returns the current tracked memory usage of opened vector indexes in bytes.
+func VectorMemoryBytes() int64 {
+	return vectorMemoryBytes.Load()
+}
+
+func checkVectorMemoryLimit(indexName string) error {
+	limit := config.Global.VectorConfig.MaxMemory
+	if limit <= 0 {
+		return nil
+	}
+	used := vectorMemoryBytes.Load()
+	if used >= limit {
+		log.Warn().
+			Str("index", indexName).
+			Int64("used_bytes", used).
+			Int64("limit_bytes", limit).
+			Msg("refused to open vector index: memory limit exceeded")
+		return fmt.Errorf("%w: used=%d limit=%d", ErrVectorMemoryLimitExceeded, used, limit)
+	}
+	return nil
+}
+
+// updateTrackedMemory updates the global counter by the delta between newBytes and *tracked.
+// Callers must hold the lock that protects *tracked.
+func updateTrackedMemory(tracked *int64, newBytes int64) {
+	if newBytes < 0 {
+		newBytes = 0
+	}
+	delta := newBytes - *tracked
+	if delta == 0 {
+		return
+	}
+	*tracked = newBytes
+	vectorMemoryBytes.Add(delta)
 }

@@ -36,6 +36,9 @@ type IVFPQSegment struct {
 	// vector idx -> docId
 	ids []int64
 
+	faissMemBytes   int64
+	trackedMemBytes int64
+
 	// For growing segments, protects cached vectors; for sealed segments, guards concurrent faiss access.
 	sync.RWMutex
 
@@ -46,6 +49,9 @@ type IVFPQSegment struct {
 func openIVFPQSegment(base *baseIndex, ref *meta.VectorSegment) (*IVFPQSegment, error) {
 	seg := &IVFPQSegment{baseIndex: base, id: ref.Id}
 	if ref.Status == vector.StatusSealed {
+		if err := checkVectorMemoryLimit(seg.getName()); err != nil {
+			return nil, err
+		}
 		if err := seg.loadFaissIndexFile(); err != nil {
 			seg.Close()
 			return nil, fmt.Errorf("open seg faiss index err: %w", err)
@@ -155,10 +161,16 @@ func (s *IVFPQSegment) saveFaissIndex(index faiss.Index) error {
 	if err != nil {
 		return err
 	}
+	var fileSize int64
+	info, err := os.Stat(f.Name())
+	if err == nil {
+		fileSize = info.Size()
+	}
 	err = s.baseIndex.files.storage.SaveFile(f.Name(), s.getFaissIndexPath())
 	if err != nil {
 		return err
 	}
+	s.faissMemBytes = fileSize
 	return nil
 }
 
@@ -170,8 +182,21 @@ func (s *IVFPQSegment) loadFaissIndexFile() error {
 	defer func() {
 		_ = closer.Close()
 	}()
-	s.index, err = faiss.ReadIndex(localFile, faiss.IOFlagReadOnly)
-	return err
+	var fileSize int64
+	info, err := os.Stat(localFile)
+	if err == nil {
+		fileSize = info.Size()
+	}
+	idx, err := faiss.ReadIndex(localFile, faiss.IOFlagReadOnly)
+	if err != nil {
+		return err
+	}
+	s.Lock()
+	s.index = idx
+	s.faissMemBytes = fileSize
+	s.syncMemoryUsage()
+	s.Unlock()
+	return nil
 }
 
 func (s *IVFPQSegment) getFaissIndexPath() string {
@@ -322,7 +347,9 @@ func (s *IVFPQSegment) save(ctx context.Context, segRef *meta.VectorSegment) err
 		return nil
 	}
 	segRef.Count = s.index.Ntotal()
-	return s.saveFaissIndex(s.index)
+	err := s.saveFaissIndex(s.index)
+	s.syncMemoryUsage()
+	return err
 }
 
 func (s *IVFPQSegment) Close() {
@@ -333,6 +360,7 @@ func (s *IVFPQSegment) Close() {
 		s.index.Delete()
 		s.index = nil
 	}
+	s.faissMemBytes = 0
 	s.writerLock.Lock()
 	defer s.writerLock.Unlock()
 	if s.vecStoreWriter != nil {
@@ -344,12 +372,27 @@ func (s *IVFPQSegment) Close() {
 	}
 	s.ids = nil
 	s.cachedVectorsCache = nil
+	s.syncMemoryUsage()
 }
 
 // freeCache requires the caller to hold the segment's write lock.
 func (s *IVFPQSegment) freeCache() {
 	s.ids = nil
 	s.cachedVectorsCache = nil
+	s.syncMemoryUsage()
+}
+
+// syncMemoryUsage recalculates memory used by the faiss index and vector cache,
+// and updates the global tracker.
+// The caller must hold the segment's write lock.
+func (s *IVFPQSegment) syncMemoryUsage() {
+	var total int64
+	if s.index != nil {
+		total += s.faissMemBytes
+	}
+	total += int64(len(s.cachedVectorsCache))*4 + int64(len(s.ids))*8
+	updateTrackedMemory(&s.trackedMemBytes, total)
+	log.Debug().Str("segment", s.getName()).Int64("segment_bytes", total).Int64("total_vector_bytes", VectorMemoryBytes()).Msg("updated IVFPQ vector memory usage")
 }
 
 func (s *IVFPQSegment) Search(ctx context.Context, segRef *meta.VectorSegment, vec []float32, k int64, nprobe int) (map[string]float32, error) {
@@ -380,12 +423,16 @@ func (s *IVFPQSegment) getVecCaches(ctx context.Context, segRef *meta.VectorSegm
 		cacheVectors = s.cachedVectorsCache
 		cacheIds = s.ids
 	} else {
-		var err error
+		err := checkVectorMemoryLimit(s.getName())
+		if err != nil {
+			return nil, nil, err
+		}
 		s.cachedVectorsCache, s.ids, err = s.getAllVectors(ctx, segRef)
 		if err != nil {
 			s.freeCache()
 			return nil, nil, err
 		}
+		s.syncMemoryUsage()
 		cacheVectors = s.cachedVectorsCache
 		cacheIds = s.ids
 	}
