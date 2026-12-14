@@ -3,22 +3,30 @@ package text
 import (
 	"errors"
 	"fmt"
-	"slices"
 
+	blugeindex "github.com/blugelabs/bluge/index"
 	"github.com/zincsearch/zincsearch/pkg/meta"
-	"github.com/zincsearch/zincsearch/pkg/vector"
 )
 
-// ShardWriteResult accumulates request-owned results across batches, including
-// results from partial writes. The store applies statistics after writing.
+const (
+	ShardIDNeedLatest int64 = -1
+	ShardIDNeedUpdate int64 = -2
+)
+
+// PreparedBatch holds Bluge batches and timestamps for one target shard.
+// ExecuteBatch resolves routing sentinels and applies DeleteOthers to old shards
+// only when the target is ShardIDNeedUpdate.
+type PreparedBatch struct {
+	Batch            *blugeindex.Batch
+	DeleteOthers     *blugeindex.Batch
+	Timestamps       []int64
+	DeleteOperations int
+}
+
+// ShardWriteResult accumulates per-second-shard write results across batches,
+// including results from partial writes. The store applies statistics after writing.
 type ShardWriteResult struct {
 	Seconds map[int64]*SecondWriteResult
-	// ReadyVectors preserves target-batch order. Only batches whose primary
-	// text write AND old-copy cleanup succeeded are eligible; vector-only batches
-	// are immediately eligible. Failed/uncertain or unstarted batches never enter
-	// this list. Statistics errors do not undo a confirmed batch's eligibility.
-	// The store drains this request-owned list after each bounded window.
-	ReadyVectors [][]*vector.VecAction
 }
 
 type SecondWriteResult struct {
@@ -29,71 +37,49 @@ type SecondWriteResult struct {
 	Timestamps  []int64
 }
 
-// ExecuteBatches executes one prepared window sequentially within a first shard.
-// The caller holds the owner Index reference and metadata write lock. Writers
-// remain cached; all statistics Readers are closed before returning.
-func (s *IndexShard) ExecuteBatches(batches map[int64]*PreparedBatch, result *ShardWriteResult) error {
-	ids := make([]int64, 0, len(batches))
-	for id := range batches {
-		ids = append(ids, id)
+// ExecuteBatch writes one prepared batch to its target second shard and cleans
+// up old copies when id is ShardIDNeedUpdate. The caller holds the metadata
+// write lock and calls RefreshWriteStats after finishing or aborting a window.
+func (s *IndexShard) ExecuteBatch(id int64, batch *PreparedBatch, result *ShardWriteResult) error {
+	target := id
+	if target < 0 {
+		target = s.GetLatestShardID()
 	}
-	slices.Sort(ids)
-	var writeErr error
-	for _, id := range ids {
-		batch := batches[id]
-		if batch.TextOperations == 0 {
-			if len(batch.Vectors) > 0 {
-				result.ReadyVectors = append(result.ReadyVectors, batch.Vectors)
+	writer, err := s.GetWriter(target)
+	if err != nil {
+		return err
+	}
+	second := result.second(target)
+	// Include attempted timestamps conservatively: an error from Batch does
+	// not promise rollback. Wider time bounds are safe; narrower bounds could
+	// hide a partially committed document from time-filtered queries.
+	second.Timestamps = append(second.Timestamps, batch.Timestamps...)
+	err = writer.Batch(batch.Batch)
+	if err != nil {
+		return fmt.Errorf("write shard %s/%d: %w", s.name, target, err)
+	}
+	if id == ShardIDNeedUpdate && batch.DeleteOperations > 0 {
+		for old := range target {
+			writer, err := s.GetWriter(old)
+			if err != nil {
+				return err
 			}
-			continue
-		}
-		target := id
-		if target < 0 {
-			target = s.GetLatestShardID()
-		}
-		writer, err := s.GetWriter(target)
-		if err != nil {
-			writeErr = err
-			break
-		}
-		second := result.second(target)
-		// Include attempted timestamps conservatively: an error from Batch does
-		// not promise rollback. Wider time bounds are safe; narrower bounds could
-		// hide a partially committed document from time-filtered queries.
-		second.Timestamps = append(second.Timestamps, batch.Timestamps...)
-		err = writer.Batch(batch.Batch)
-		if err != nil {
-			writeErr = fmt.Errorf("write shard %s/%d: %w", s.name, target, err)
-			break
-		}
-		if id == ShardIDNeedUpdate && batch.DeleteOperations > 0 {
-			for old := range target {
-				writer, err := s.GetWriter(old)
-				if err != nil {
-					writeErr = err
-					break
-				}
-				result.second(old)
-				err = writer.Batch(batch.DeleteOthers)
-				if err != nil {
-					writeErr = fmt.Errorf("delete old copies in shard %s/%d: %w", s.name, old, err)
-					break
-				}
+			result.second(old)
+			err = writer.Batch(batch.DeleteOthers)
+			if err != nil {
+				return fmt.Errorf("delete old copies in shard %s/%d: %w", s.name, old, err)
 			}
-			if writeErr != nil {
-				break
-			}
-		}
-		if len(batch.Vectors) > 0 {
-			result.ReadyVectors = append(result.ReadyVectors, batch.Vectors)
 		}
 	}
-	// Refresh every attempted shard even when Batch or a later old-copy deletion
-	// fails. Never replace an existing count with zero when reading it failed.
+	return nil
+}
+
+// RefreshWriteStats reads storage size and document count for every attempted
+// second shard in result. Writers remain cached; RefreshWriteStats closes every
+// statistics Reader before returning.
+func (s *IndexShard) RefreshWriteStats(result *ShardWriteResult) error {
+	// Never replace an existing count with zero when reading it fails.
 	var errs []error
-	if writeErr != nil {
-		errs = append(errs, writeErr)
-	}
 	for id, second := range result.Seconds {
 		writer, err := s.GetWriter(id)
 		if err != nil {

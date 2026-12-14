@@ -34,7 +34,7 @@ func (index *Index) CreateDocuments(operations []DocOperation) error {
 	}
 	shard := index.text.GetShard()
 	ref := index.ref.Shards[shard.GetID()]
-	ops := make([]text.Operation, 0, len(operations))
+	ops := make([]writeOperation, 0, len(operations))
 	for _, operation := range operations {
 		id := text.ShardIDNeedLatest
 		update := operation.Update
@@ -81,7 +81,7 @@ func (index *Index) UpdateDocument(docID string, doc map[string]any, insert bool
 	if err != nil {
 		return errors.Join(err, index.save())
 	}
-	return index.commit(shard, []text.Operation{op})
+	return index.commit(shard, []writeOperation{op})
 }
 
 func (index *Index) DeleteDocument(docID string) error {
@@ -112,7 +112,7 @@ func (index *Index) DeleteDocuments(docIDs []string) error {
 func (index *Index) deleteDocuments(docIDs []string, ignoreMissing bool) error {
 	shard := index.text.GetShard()
 	ref := index.ref.Shards[shard.GetID()]
-	ops := make([]text.Operation, 0, len(docIDs))
+	ops := make([]writeOperation, 0, len(docIDs))
 	for _, docID := range docIDs {
 		if len(index.ref.VecIndexes) > 0 && base62.Encode(base62.Decode(docID)) != docID {
 			return fmt.Errorf("document ID (%v) is not a valid base62 string", docID)
@@ -131,10 +131,10 @@ func (index *Index) deleteDocuments(docIDs []string, ignoreMissing bool) error {
 				return err
 			}
 		}
-		ops = append(ops, text.Operation{
-			DocID:   docID,
-			Action:  action,
-			ShardID: id,
+		ops = append(ops, writeOperation{
+			docID:   docID,
+			action:  action,
+			shardID: id,
 		})
 	}
 	return index.commit(shard, ops)

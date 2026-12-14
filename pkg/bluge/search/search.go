@@ -81,6 +81,11 @@ func MultiZincSearch(
 	analyzers map[string]*analysis.Analyzer,
 	searchers ...Searcher,
 ) (response *meta.SearchResponse, err error) {
+	// We wrap each Searcher in a requestSearcher so that Close can be called
+	// safely more than once. searchShard closes its searcher as soon as a shard
+	// finishes, and the deferred cleanup below calls Close on every searcher
+	// again to close any still-open ones (for example, on early return or in
+	// the single-shard path) and collect close errors.
 	requestSearchers := make([]*requestSearcher, len(searchers))
 	for i, searcher := range searchers {
 		requestSearchers[i] = &requestSearcher{Searcher: searcher}

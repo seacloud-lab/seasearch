@@ -21,61 +21,45 @@ type Document struct {
 	Timestamp int64
 }
 
-// BuildDocument borrows mappings and immutable analyzers only during this call.
+// BuildDocument reads mappings and immutable analyzers only during this call.
+// The caller handles fields mapped as vectors separately.
 // It neither modifies metadata nor opens resources. The timestamp remains in
 // Document so the caller can update metadata after a successful Batch.
-func BuildDocument(indexName, docID string, doc *Document, mappings *meta.Mappings, analyzers map[string]*analysis.Analyzer) (*bluge.Document, map[string][]float32, error) {
+func BuildDocument(indexName, docID string, doc *Document, mappings *meta.Mappings, analyzers map[string]*analysis.Analyzer) (*bluge.Document, error) {
 	if doc == nil {
-		return nil, nil, fmt.Errorf("document %s has no prepared data", docID)
+		return nil, fmt.Errorf("document %s has no prepared data", docID)
 	}
 	bdoc := bluge.NewDocument(docID)
-	vectors := make(map[string][]float32)
 	for key, value := range doc.Fields {
 		if value == nil {
 			continue
 		}
 		prop, ok := mappings.GetProperty(key)
-		if !ok || !prop.Index {
-			continue
-		}
-		if prop.Type == "vector" {
-			values, ok := value.([]any)
-			if !ok || len(values) != prop.Dims {
-				return nil, nil, fmt.Errorf("invalid prepared vector field %s", key)
-			}
-			vector := make([]float32, len(values))
-			for i, value := range values {
-				number, ok := value.(float64)
-				if !ok {
-					return nil, nil, fmt.Errorf("invalid prepared vector field %s at %d", key, i)
-				}
-				vector[i] = float32(number)
-			}
-			vectors[key] = vector
+		if !ok || !prop.Index || prop.Type == "vector" {
 			continue
 		}
 		if values, ok := value.([]any); ok {
 			for _, value := range values {
 				err := buildField(mappings, analyzers, bdoc, key, value)
 				if err != nil {
-					return nil, nil, err
+					return nil, err
 				}
 			}
 		} else {
 			err := buildField(mappings, analyzers, bdoc, key, value)
 			if err != nil {
-				return nil, nil, err
+				return nil, err
 			}
 		}
 	}
 	source, err := json.Marshal(doc.Source)
 	if err != nil {
-		return nil, nil, fmt.Errorf("serialize document %s source: %w", docID, err)
+		return nil, fmt.Errorf("serialize document %s source: %w", docID, err)
 	}
 	bdoc.AddField(bluge.NewStoredOnlyField("_source", source))
 	bdoc.AddField(bluge.NewStoredOnlyField("_index", []byte(indexName)))
 	bdoc.SetTimestamp(doc.Timestamp)
-	return bdoc, vectors, nil
+	return bdoc, nil
 }
 
 func buildField(mappings *meta.Mappings, analyzers map[string]*analysis.Analyzer, bdoc *bluge.Document, key string, value any) error {

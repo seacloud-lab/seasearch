@@ -275,8 +275,8 @@ func TestIndex_BuildBlugeDocumentFromJSON(t *testing.T) {
 				return
 			}
 			assert.Nil(t, err)
-			assert.NotNil(t, got.Document)
-			got2, _, err := text.BuildDocument(indexName, tt.args.docID, got.Document, index.ref.Mappings, index.analyzers)
+			assert.NotNil(t, got.document)
+			got2, err := text.BuildDocument(indexName, tt.args.docID, got.document, index.ref.Mappings, index.analyzers)
 			if tt.wantErr {
 				assert.Error(t, err)
 				return

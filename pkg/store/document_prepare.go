@@ -17,19 +17,19 @@ import (
 // second shard and whether this is an insert or update before calling it. Mapping
 // changes remain dirty even if a later field fails validation; this helper does
 // not save metadata or open Writers. The enclosing write operation handles both.
-func (index *Index) prepareDocument(docID string, doc map[string]any, update bool, shardID int64) (text.Operation, error) {
+func (index *Index) prepareDocument(docID string, doc map[string]any, update bool, shardID int64) (writeOperation, error) {
 	if index.readOnly {
-		return text.Operation{}, text.ErrReadOnly
+		return writeOperation{}, text.ErrReadOnly
 	}
 	if len(index.ref.VecIndexes) > 0 && base62.Encode(base62.Decode(docID)) != docID {
-		return text.Operation{}, fmt.Errorf("document ID (%v) is not a valid base62 string", docID)
+		return writeOperation{}, fmt.Errorf("document ID (%v) is not a valid base62 string", docID)
 	}
 	// Own the request data: flatten retains scalar arrays, and normalization must
 	// not change the caller's source or another operation in the same request.
 	source := copyDocument(doc)
 	fields, err := flatten.Flatten(source, "")
 	if err != nil {
-		return text.Operation{}, err
+		return writeOperation{}, err
 	}
 	mappings := index.ref.Mappings
 	for key, value := range fields {
@@ -46,18 +46,19 @@ func (index *Index) prepareDocument(docID string, doc map[string]any, update boo
 		if prop.Type == "vector" {
 			values, ok := value.([]any)
 			if !ok {
-				return text.Operation{}, fmt.Errorf("invalid vector field %s: expected an array", key)
+				return writeOperation{}, fmt.Errorf("invalid vector field %s: expected an array", key)
 			}
 			if len(values) != prop.Dims {
-				return text.Operation{}, fmt.Errorf("vector dims should be %d, but got %d", prop.Dims, len(values))
+				return writeOperation{}, fmt.Errorf("vector dims should be %d, but got %d", prop.Dims, len(values))
 			}
 			for i, value := range values {
-				values[i], err = zutils.ToFloat64(value)
+				number, err := zutils.ToFloat64(value)
 				if err != nil {
-					return text.Operation{}, fmt.Errorf("invalid vector field %s: %w", key, err)
+					return writeOperation{}, fmt.Errorf("invalid vector field %s: %w", key, err)
 				}
+				// Nested vectors remain in the source as float64 values.
+				values[i] = number
 			}
-			fields[key] = values
 			// Preserve the existing source rule: remove top-level vector fields.
 			delete(source, key)
 			continue
@@ -66,14 +67,14 @@ func (index *Index) prepareDocument(docID string, doc map[string]any, update boo
 			for i, value := range values {
 				values[i], err = normalizeField(prop, key, value)
 				if err != nil {
-					return text.Operation{}, err
+					return writeOperation{}, err
 				}
 			}
 			fields[key] = values
 		} else {
 			fields[key], err = normalizeField(prop, key, value)
 			if err != nil {
-				return text.Operation{}, err
+				return writeOperation{}, err
 			}
 		}
 	}
@@ -83,7 +84,7 @@ func (index *Index) prepareDocument(docID string, doc map[string]any, update boo
 		prop, _ := mappings.GetProperty(meta.TimeFieldName)
 		timestamp, err = zutils.ParseTime(value, prop.Format, prop.TimeZone)
 		if err != nil {
-			return text.Operation{}, fmt.Errorf("field [%s] value [%v] parse err: %w", meta.TimeFieldName, value, err)
+			return writeOperation{}, fmt.Errorf("field [%s] value [%v] parse err: %w", meta.TimeFieldName, value, err)
 		}
 		delete(source, meta.TimeFieldName)
 	}
@@ -95,11 +96,11 @@ func (index *Index) prepareDocument(docID string, doc map[string]any, update boo
 	if update {
 		action = meta.ActionTypeUpdate
 	}
-	return text.Operation{
-		DocID:   docID,
-		Action:  action,
-		ShardID: shardID,
-		Document: &text.Document{
+	return writeOperation{
+		docID:   docID,
+		action:  action,
+		shardID: shardID,
+		document: &text.Document{
 			Fields:    fields,
 			Source:    source,
 			Timestamp: timestamp.UnixNano(),
