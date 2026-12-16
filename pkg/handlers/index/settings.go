@@ -21,9 +21,10 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	"github.com/zincsearch/zincsearch/pkg/core"
+	"github.com/zincsearch/zincsearch/pkg/catalog"
+	zincerrors "github.com/zincsearch/zincsearch/pkg/errors"
 	"github.com/zincsearch/zincsearch/pkg/meta"
-	zincanalysis "github.com/zincsearch/zincsearch/pkg/uquery/analysis"
+	"github.com/zincsearch/zincsearch/pkg/store"
 	"github.com/zincsearch/zincsearch/pkg/zutils"
 )
 
@@ -38,7 +39,7 @@ import (
 // @Router /api/{index}/_settings [get]
 func GetSettings(c *gin.Context) {
 	indexName := c.Param("target")
-	index, err := core.GetIndexMetadata(indexName)
+	index, err := catalog.GetIndexMetadata(indexName)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, meta.HTTPResponseError{Error: "index " + indexName + " does not exists"})
 		return
@@ -82,47 +83,41 @@ func SetSettings(c *gin.Context) {
 		return
 	}
 
-	analyzers, err := zincanalysis.RequestAnalyzer(settings.Analysis)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, meta.HTTPResponseError{Error: err.Error()})
-		return
-	}
-
-	index, exists, err := core.IndexMgr.GetOrCreate(indexName)
-	if err != nil {
-		if errors.Is(err, core.ErrIndexServerMismatch) {
-			zutils.GinRenderJSON(c, http.StatusNotAcceptable, meta.HTTPResponseError{Error: err.Error()})
+	// Analysis settings (analyzers/tokenizers/filters) are frozen when an index
+	// is created and cannot be modified or rebuilt after publication. Calling
+	// store.Create directly avoids both check-then-create races and publishing
+	// a default index via OpenOrCreate before applying settings:
+	// - If the index does not exist, store.Create merges templates with the
+	//   request settings, initializes analyzers, persists metadata, and
+	//   publishes the index atomically under store locks.
+	// - If it already exists (ErrIndexAlreadyExists), any non-empty analysis
+	//   setting is rejected with 400, while an empty settings/analysis payload
+	//   is a no-op 200 (IndexSettings currently only holds Analysis).
+	index, err := store.Create(&meta.IndexSimple{Name: indexName, Settings: settings})
+	if errors.Is(err, store.ErrIndexAlreadyExists) {
+		analysis := settings.Analysis
+		if analysis != nil && (len(analysis.Analyzer) > 0 || len(analysis.CharFilter) > 0 ||
+			len(analysis.Tokenizer) > 0 || len(analysis.TokenFilter) > 0 || len(analysis.Filter) > 0) {
+			c.JSON(http.StatusBadRequest, meta.HTTPResponseError{Error: "can't update analysis for existing index"})
 			return
 		}
-		c.JSON(http.StatusInternalServerError, meta.HTTPResponseError{Error: err.Error()})
-		return
-	}
-	if exists {
-		if settings.Analysis != nil && len(settings.Analysis.Analyzer) > 0 {
-			c.JSON(http.StatusBadRequest, meta.HTTPResponseError{Error: "can't update analyzer for existing index"})
-			return
-		}
-		// store index
-		if err := core.IndexMgr.Store(index); err != nil {
-			c.JSON(http.StatusInternalServerError, meta.HTTPResponseError{Error: err.Error()})
-			return
-		}
-
 		c.JSON(http.StatusOK, meta.HTTPResponse{Message: "ok"})
 		return
 	}
-
-	// update settings
-	_ = index.SetSettings(settings)
-
-	// update analyzers
-	_ = index.SetAnalyzers(analyzers)
-
-	// store index
-	if err := core.IndexMgr.Store(index); err != nil {
-		c.JSON(http.StatusInternalServerError, meta.HTTPResponseError{Error: err.Error()})
+	if err != nil {
+		if errors.Is(err, zincerrors.ErrIndexServerMismatch) {
+			zutils.GinRenderJSON(c, http.StatusNotAcceptable, meta.HTTPResponseError{Error: err.Error()})
+			return
+		}
+		code := http.StatusInternalServerError
+		var configErr *zincerrors.Error
+		if errors.As(err, &configErr) {
+			code = http.StatusBadRequest
+		}
+		c.JSON(code, meta.HTTPResponseError{Error: err.Error()})
 		return
 	}
+	defer index.Close()
 
 	c.JSON(http.StatusOK, meta.HTTPResponse{Message: "ok"})
 }
